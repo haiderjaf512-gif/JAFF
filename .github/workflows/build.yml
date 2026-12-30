@@ -1,0 +1,1222 @@
+name: Build Jaff AI
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Keep one signing key so updates keep your chats
+        run: |
+          if [ ! -f jaff.keystore ]; then
+            keytool -genkeypair -keystore jaff.keystore -storepass android -keypass android -alias jaff -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Jaff AI"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add jaff.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
+      - name: Create project
+        run: |
+          mkdir -p app app/src/main app/src/main/java/com/haider/jaff app/src/main/res/drawable
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.10.1' }
+          android {
+            namespace 'com.haider.jaff'
+            compileSdk 36
+            defaultConfig { applicationId 'com.haider.jaff'; minSdk 30; targetSdk 36
+              versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '1.0' }
+            signingConfigs { debug { storeFile rootProject.file('jaff.keystore'); storePassword 'android'; keyAlias 'jaff'; keyPassword 'android' } }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.speech.action.RECOGNIZE_SPEECH"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="Jaff AI" android:icon="@drawable/logo" android:allowBackup="false" android:usesCleartextTraffic="false" android:enableOnBackInvokedCallback="false"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize"
+                  android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".VoiceService" android:exported="false" android:foregroundServiceType="microphone"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/haider/jaff/Brain.java <<'EOF'
+          package com.haider.jaff;
+
+          import android.content.*;
+          import android.content.pm.*;
+          import org.json.*;
+          import java.io.*;
+          import java.net.*;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Locale;
+
+          final class Brain {
+            static final String[] MODELS = {"gemini-flash-latest", "gemini-flash-lite-latest", "gemini-flash-lite-latest"};
+
+            interface Listener { void partial(String textSoFar); }
+
+            /* Call from a background thread. */
+            static String answer(Context c, JSONArray messages) { return answer(c, messages, null); }
+
+            static String answer(Context c, JSONArray messages, Listener listener) {
+              String key = Secret.key();
+              int code = 0;
+              String problem = "";
+              try {
+                JSONArray contents = new JSONArray();
+                for (int i = Math.max(0, messages.length() - 30); i < messages.length(); i++) {
+                  JSONObject m = messages.getJSONObject(i);
+                  if (contents.length() == 0 && !"user".equals(m.getString("role"))) continue;
+                  String said = m.getString("text");
+                  if ("model".equals(m.getString("role")) && (said.startsWith("I could not get an answer")
+                      || said.startsWith("The AI server is busy") || said.startsWith("AI error"))) continue;
+                  contents.put(new JSONObject().put("role", m.getString("role"))
+                      .put("parts", new JSONArray().put(new JSONObject().put("text", m.getString("text")))));
+                }
+                boolean smart = Prefs.number(c, "mode", 0, 2) == 1;
+                boolean thinking = true;
+                for (int attempt = 0; attempt < MODELS.length; attempt++) {
+                  try {
+                    JSONObject request = new JSONObject().put("contents", contents)
+                        .put("systemInstruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", Prefs.rules(c)))));
+                    if (thinking) request.put("generationConfig", new JSONObject().put("thinkingConfig",
+                        new JSONObject().put("thinkingLevel", smart ? "high" : "low")));
+                    HttpURLConnection h = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/"
+                        + MODELS[attempt] + ":streamGenerateContent?alt=sse").openConnection();
+                    h.setConnectTimeout(15000);
+                    h.setReadTimeout(smart || attempt > 0 ? 120000 : 60000);
+                    h.setDoOutput(true);
+                    h.setRequestProperty("Content-Type", "application/json");
+                    h.setRequestProperty("x-goog-api-key", key);
+                    try (OutputStream out = h.getOutputStream()) { out.write(request.toString().getBytes(StandardCharsets.UTF_8)); }
+                    code = h.getResponseCode();
+                    if (code == 200) {
+                      StringBuilder text = new StringBuilder();
+                      try (BufferedReader in = new BufferedReader(new InputStreamReader(h.getInputStream(), StandardCharsets.UTF_8))) {
+                        for (String line; (line = in.readLine()) != null; ) {
+                          if (!line.startsWith("data:")) continue;
+                          JSONArray candidates = new JSONObject(line.substring(5).trim()).optJSONArray("candidates");
+                          if (candidates == null || candidates.length() == 0) continue;
+                          JSONObject content = candidates.getJSONObject(0).optJSONObject("content");
+                          JSONArray parts = content == null ? null : content.optJSONArray("parts");
+                          if (parts == null) continue;
+                          for (int i = 0; i < parts.length(); i++) {
+                            JSONObject part = parts.getJSONObject(i);
+                            if (!part.optBoolean("thought")) text.append(part.optString("text"));
+                          }
+                          if (listener != null && text.length() > 0) listener.partial(text.toString());
+                        }
+                      }
+                      if (text.length() > 0) return text.toString();
+                      problem = "empty answer";
+                      continue;
+                    }
+                    if (code == 400 && thinking) { thinking = false; attempt--; continue; }
+                    if (code != 429 && code != 404 && code < 500) break;
+                    Thread.sleep(800);
+                  } catch (IOException | JSONException e) {
+                    code = 0;
+                    problem = e.getClass().getSimpleName();
+                    Thread.sleep(800);
+                  }
+                }
+              } catch (Exception e) {
+                problem = e.getClass().getSimpleName();
+              }
+              if (!problem.isEmpty() && (code == 0 || code == 200))
+                return "I could not get an answer (" + problem + "). Please try again.";
+              if (code == 429) return "The free limit is reached. Try again later.";
+              if (code >= 500) return "The AI server is busy. Please try again in a few minutes.";
+              if (code == 400 || code == 401 || code == 403) return "The AI service rejected the app key. The app owner needs to update it.";
+              return "AI error " + code;
+            }
+
+            private static final String[][] NAMES = {
+              {"youtube", "\u06cc\u0648\u0679\u06cc\u0648\u0628", "\u092f\u0942\u091f\u094d\u092f\u0942\u092c"},
+              {"whatsapp", "\u0648\u0627\u0679\u0633\u0627\u06cc\u067e", "\u0648\u0627\u0679\u0633\u0627\u067e", "\u0935\u094d\u0939\u093e\u091f\u094d\u0938\u090f\u092a"},
+              {"instagram", "\u0627\u0646\u0633\u0679\u0627\u06af\u0631\u0627\u0645", "\u0907\u0902\u0938\u094d\u091f\u093e\u0917\u094d\u0930\u093e\u092e"},
+              {"facebook", "\u0641\u06cc\u0633\u0628\u06a9"}, {"gmail", "\u062c\u06cc\u0645\u06cc\u0644"},
+              {"calendar", "\u06a9\u06cc\u0644\u0646\u0688\u0631", "callender", "calender"}, {"camera", "\u06a9\u06cc\u0645\u0631\u06c1", "\u06a9\u06cc\u0645\u0631\u0627"},
+              {"settings", "\u0633\u06cc\u0679\u0646\u06af\u0632", "setting"}, {"chrome", "\u06a9\u0631\u0648\u0645"},
+              {"freefire", "\u0641\u0631\u06cc\u0641\u0627\u0626\u0631"}};
+
+            private static final java.util.regex.Pattern[] REQUESTS = {
+              java.util.regex.Pattern.compile("^(?:please )?open (?:the )?(.+?)(?: app)?(?: please)?$"),
+              java.util.regex.Pattern.compile("^(.+?)(?: app)? (?:open karo|open kar do|open karein|open kren|open|kholo|khol do|kholen|kholdo|chalao|\u06a9\u06be\u0648\u0644\u0648|\u06a9\u06be\u0648\u0644 \u062f\u0648|\u06a9\u06be\u0648\u0644\u06cc\u06ba|\u0627\u0648\u067e\u0646 \u06a9\u0631\u0648|\u0916\u094b\u0932\u094b)$")};
+
+            /* Returns null if the text is not a request to open an app. */
+            static String openApp(Context c, String said) {
+              if (!Prefs.of(c).getBoolean("apps", true)) return null;
+              String text = said.toLowerCase(Locale.ROOT).trim().replaceAll("[.!?\u06d4\u061f]+$", "");
+              String name = null;
+              for (java.util.regex.Pattern request : REQUESTS) {
+                java.util.regex.Matcher match = request.matcher(text);
+                if (name == null && match.find()) name = match.group(1);
+              }
+              if (name == null || name.split(" ").length > 3) return null;
+              String wanted = name.replace(" ", "");
+              for (String[] names : NAMES)
+                for (String other : names) if (wanted.equals(other)) wanted = names[0];
+              PackageManager pm = c.getPackageManager();
+              ResolveInfo best = null;
+              for (ResolveInfo r : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
+                String label = r.loadLabel(pm).toString().toLowerCase(Locale.ROOT).replace(" ", "");
+                if (label.equals(wanted)) { best = r; break; }
+                if (best == null && wanted.length() > 2 && label.contains(wanted)) best = r;
+              }
+              Intent launch = best == null ? null : pm.getLaunchIntentForPackage(best.activityInfo.packageName);
+              if (launch == null) return "I could not find an app called " + name + " on this phone.";
+              if (c instanceof android.app.Service && !android.provider.Settings.canDrawOverlays(c))
+                return "Open Jaff Settings and tap Allow opening apps in hands-free.";
+              try { c.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+              catch (Exception e) { return "I could not open that app."; }
+              return "Opening " + best.loadLabel(pm);
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/haider/jaff/MainActivity.java <<'EOF'
+          package com.haider.jaff;
+
+          import android.Manifest;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.text.InputType;
+          import android.view.*;
+          import android.widget.*;
+          import org.json.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            private int BG, CARD, MINE, ACCENT, TEXT, SOFT;
+            private boolean dark;
+            private final Set<Long> waiting = new HashSet<>();
+            private final Map<Long, String> partial = new HashMap<>();
+            private TextView live;
+            private boolean asking, unlocked;
+            private long leftAt;
+            private AlertDialog settings;
+            private long chat = System.currentTimeMillis();
+            private LinearLayout messages, list;
+            private ScrollView scroll;
+            private FrameLayout drawer;
+            private EditText input;
+            private TextToSpeech voice;
+            private SharedPreferences prefs;
+
+            @Override public void onCreate(Bundle saved) {
+              prefs = Prefs.of(this);
+              dark = prefs.getBoolean("dark", true);
+              setTheme(dark ? android.R.style.Theme_DeviceDefault_NoActionBar : android.R.style.Theme_DeviceDefault_Light_NoActionBar);
+              super.onCreate(saved);
+              secure();
+              BG = dark ? 0xFF0B0B12 : 0xFFF6F4FC;
+              CARD = dark ? 0xFF1A1830 : 0xFFFFFFFF;
+              MINE = 0xFF5B35D5;
+              ACCENT = dark ? 0xFFB49CFF : 0xFF5B35D5;
+              TEXT = dark ? Color.WHITE : 0xFF17132B;
+              SOFT = dark ? Color.LTGRAY : Color.DKGRAY;
+              if (saved != null) chat = saved.getLong("chat", chat);
+              voice = new TextToSpeech(this, status -> {});
+              if (saved != null) { next(); return; }
+              LinearLayout splash = column();
+              splash.setGravity(Gravity.CENTER);
+              splash.setBackgroundColor(BG);
+              ImageView logo = new ImageView(this);
+              logo.setImageResource(getResources().getIdentifier("logo", "drawable", getPackageName()));
+              splash.addView(logo, new LinearLayout.LayoutParams(dp(120), dp(120)));
+              TextView name = label("Jaff AI", 32, ACCENT);
+              name.setGravity(Gravity.CENTER);
+              splash.addView(name);
+              TextView line = label("Think. Ask. Do.", 15, SOFT);
+              line.setGravity(Gravity.CENTER);
+              splash.addView(line);
+              setContentView(splash);
+              splash.postDelayed(() -> { if (!isDestroyed()) next(); }, 1200);
+            }
+
+            private void next() {
+              if (prefs.getBoolean("setup", false)) showChat(); else showSetup();
+            }
+
+            private void showSetup() {
+              LinearLayout box = column();
+              box.setGravity(Gravity.CENTER_VERTICAL);
+              box.setPadding(dp(28), dp(28), dp(28), dp(28));
+              box.addView(label("Welcome to Jaff AI", 26, ACCENT));
+              box.addView(label("Choose your voice language", 16, TEXT));
+              Spinner language = spinner(box, Prefs.LANGUAGES, Prefs.language(this));
+              box.addView(label("Choose Jaff's personality", 16, TEXT));
+              Spinner personality = spinner(box, Prefs.PERSONALITIES, Prefs.number(this, "personality", 0, 3));
+              Button go = button("Continue", v -> {
+                prefs.edit().putInt("lang", language.getSelectedItemPosition())
+                    .putInt("personality", personality.getSelectedItemPosition()).putBoolean("setup", true).apply();
+                showChat();
+              });
+              paint(go, MINE, Color.WHITE);
+              box.addView(go);
+              ScrollView s = new ScrollView(this);
+              s.setFillViewport(true);
+              s.setBackgroundColor(BG);
+              s.setFitsSystemWindows(true);
+              s.addView(box);
+              setContentView(s);
+            }
+
+            private Spinner spinner(LinearLayout box, String[] items, int chosen) {
+              Spinner s = new Spinner(this);
+              s.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, items));
+              s.setSelection(chosen);
+              box.addView(s, new LinearLayout.LayoutParams(-1, dp(52)));
+              return s;
+            }
+
+            private void showChat() {
+              FrameLayout root = new FrameLayout(this);
+              root.setBackgroundColor(BG);
+              root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
+                v.setPadding(i.left, i.top, i.right, i.bottom);
+                return WindowInsets.CONSUMED;
+              });
+
+              LinearLayout page = column();
+              LinearLayout bar = row();
+              bar.addView(button("\u2630", v -> showDrawer()));
+              TextView title = label("Jaff AI", 20, ACCENT);
+              title.setGravity(Gravity.CENTER);
+              bar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+              bar.addView(button("\u2699", v -> showSettings()));
+              page.addView(bar);
+
+              messages = column();
+              messages.setPadding(dp(12), dp(8), dp(12), dp(8));
+              scroll = new ScrollView(this);
+              scroll.addView(messages);
+              page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+              LinearLayout entry = row();
+              input = new EditText(this);
+              input.setHint("Message Jaff");
+              input.setTextColor(TEXT);
+              input.setHintTextColor(Color.GRAY);
+              input.setMaxLines(4);
+              input.setBackground(shape(CARD, 24));
+              input.setPadding(dp(18), dp(12), dp(18), dp(12));
+              entry.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
+              entry.addView(button("\uD83C\uDFA4", v -> talk()));
+              Button sendButton = button("Send", v -> {
+                String text = input.getText().toString().trim();
+                if (!text.isEmpty() && send(text, false)) input.setText("");
+              });
+              paint(sendButton, MINE, Color.WHITE);
+              entry.addView(sendButton);
+              page.addView(entry);
+              root.addView(page);
+
+              drawer = new FrameLayout(this);
+              drawer.setBackgroundColor(0x99000000);
+              drawer.setClickable(true);
+              drawer.setOnClickListener(v -> drawer.setVisibility(View.GONE));
+              LinearLayout side = column();
+              side.setBackgroundColor(CARD);
+              side.setClickable(true);
+              side.setPadding(dp(8), dp(8), dp(8), dp(8));
+              side.addView(button("+ New chat", v -> openChat(System.currentTimeMillis())));
+              side.addView(label("History (hold to delete)", 13, SOFT));
+              list = column();
+              ScrollView chats = new ScrollView(this);
+              chats.addView(list);
+              side.addView(chats, new LinearLayout.LayoutParams(-1, 0, 1));
+              drawer.addView(side, new FrameLayout.LayoutParams(dp(290), -1));
+              drawer.setVisibility(View.GONE);
+              root.addView(drawer);
+              setContentView(root);
+              render();
+            }
+
+            @Override protected void onResume() { super.onResume(); if (messages != null) render(); }
+            @Override protected void onSaveInstanceState(Bundle out) { super.onSaveInstanceState(out); out.putLong("chat", chat); }
+            @Override protected void onDestroy() { Speaker.stop(voice); voice.shutdown(); super.onDestroy(); }
+
+            @Override public void onBackPressed() {
+              if (drawer != null && drawer.getVisibility() == View.VISIBLE) drawer.setVisibility(View.GONE);
+              else super.onBackPressed();
+            }
+
+            private int dp(int n) { return (int) (n * getResources().getDisplayMetrics().density); }
+            private LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
+            private LinearLayout row() { LinearLayout l = new LinearLayout(this); l.setGravity(Gravity.CENTER_VERTICAL); l.setPadding(dp(6), dp(4), dp(6), dp(4)); return l; }
+
+            private TextView label(String text, int size, int color) {
+              TextView t = new TextView(this);
+              t.setText(text);
+              t.setTextSize(size);
+              t.setTextColor(color);
+              t.setPadding(dp(8), dp(8), dp(8), dp(8));
+              return t;
+            }
+
+            private Button button(String text, View.OnClickListener action) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setAllCaps(false);
+              b.setMinWidth(0);
+              b.setMinimumWidth(dp(52));
+              b.setOnClickListener(action);
+              paint(b, CARD, TEXT);
+              return b;
+            }
+
+            private GradientDrawable shape(int color, int radius) {
+              GradientDrawable d = new GradientDrawable();
+              d.setColor(color);
+              d.setCornerRadius(dp(radius));
+              return d;
+            }
+
+            private void paint(Button b, int back, int front) {
+              b.setBackground(new android.graphics.drawable.InsetDrawable(shape(back, 24), dp(3)));
+              b.setTextColor(front);
+              b.setStateListAnimator(null);
+              b.setPadding(dp(16), dp(12), dp(16), dp(12));
+            }
+
+            private void home() {
+              int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+              String greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+              TextView hello = label(greeting, 30, ACCENT);
+              hello.setPadding(dp(8), dp(40), dp(8), 0);
+              messages.addView(hello);
+              messages.addView(label("How can Jaff help you today?", 18, SOFT));
+              String[][] ideas = {{"Tell me a joke", "Tell me a joke"}, {"Write an essay", "Write a short essay about friendship"},
+                  {"Explain something", "Explain how the internet works in simple words"}, {"Make a study plan", "Help me make a study plan"}};
+              for (String[] idea : ideas) {
+                TextView card = label(idea[0] + "  \u2192", 17, TEXT);
+                card.setPadding(dp(18), dp(18), dp(18), dp(18));
+                card.setBackground(shape(CARD, 18));
+                card.setOnClickListener(v -> send(idea[1], false));
+                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+                p.topMargin = dp(12);
+                messages.addView(card, p);
+              }
+            }
+
+            private TextView bubble(String text, boolean mine) {
+              TextView t = label(text, new int[]{14, 16, 20}[Prefs.number(this, "size", 1, 3)], mine ? Color.WHITE : TEXT);
+              t.setTextIsSelectable(true);
+              t.setMaxWidth(dp(300));
+              t.setPadding(dp(14), dp(10), dp(14), dp(10));
+              GradientDrawable shape = new GradientDrawable();
+              shape.setColor(mine ? MINE : CARD);
+              shape.setCornerRadius(dp(16));
+              t.setBackground(shape);
+              LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+              p.gravity = mine ? Gravity.END : Gravity.START;
+              p.topMargin = dp(8);
+              messages.addView(t, p);
+              return t;
+            }
+
+            private void actions(String text, int index, int rating, boolean last) {
+              LinearLayout line = row();
+              line.addView(action("Copy", v -> {
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Jaff", text));
+                Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
+              }));
+              line.addView(action("Share", v -> startActivity(Intent.createChooser(
+                  new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share answer"))));
+              line.addView(action(rating == 1 ? "\uD83D\uDC4D \u2713" : "\uD83D\uDC4D", v -> { Store.rate(this, chat, index, 1); render(); }));
+              line.addView(action(rating == -1 ? "\uD83D\uDC4E \u2713" : "\uD83D\uDC4E", v -> { Store.rate(this, chat, index, -1); render(); }));
+              if (last) line.addView(action("Retry", v -> {
+                if (!waiting.contains(chat) && Store.dropLastReply(this, chat)) generate(chat, false);
+              }));
+              HorizontalScrollView wrap = new HorizontalScrollView(this);
+              wrap.addView(line);
+              messages.addView(wrap);
+            }
+
+            private TextView action(String text, View.OnClickListener tap) {
+              TextView t = label(text, 13, SOFT);
+              t.setPadding(dp(10), dp(10), dp(14), dp(10));
+              t.setOnClickListener(tap);
+              return t;
+            }
+
+            private void render() {
+              messages.removeAllViews();
+              live = null;
+              JSONArray all = Store.messages(this, chat);
+              if (all.length() == 0 && !waiting.contains(chat)) home();
+              for (int i = 0; i < all.length(); i++) {
+                JSONObject m = all.optJSONObject(i);
+                boolean mine = "user".equals(m.optString("role"));
+                bubble(m.optString("text"), mine);
+                if (!mine) actions(m.optString("text"), i, m.optInt("rating"), i == all.length() - 1);
+              }
+              if (waiting.contains(chat)) {
+                String soFar = partial.get(chat);
+                live = bubble(soFar == null ? "Thinking..." : soFar, false);
+              }
+              scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+            }
+
+            private boolean send(String text, boolean spoken) {
+              final long id = chat;
+              if (waiting.contains(id)) return false;
+              Store.add(this, id, "user", text);
+              String opened = Prefs.switchLanguage(this, text);
+              if (opened == null) opened = Brain.openApp(this, text);
+              if (opened != null) { reply(id, opened, spoken); return true; }
+              generate(id, spoken);
+              return true;
+            }
+
+            private void generate(long id, boolean spoken) {
+              waiting.add(id);
+              partial.remove(id);
+              render();
+              Context app = getApplicationContext();
+              new Thread(() -> {
+                String answer = Brain.answer(app, Store.messages(app, id), soFar -> runOnUiThread(() -> {
+                  if (!waiting.contains(id)) return;
+                  partial.put(id, soFar);
+                  if (id != chat || live == null) return;
+                  boolean atBottom = messages.getHeight() - scroll.getScrollY() - scroll.getHeight() < dp(80);
+                  live.setText(soFar);
+                  if (atBottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+                }));
+                runOnUiThread(() -> { waiting.remove(id); partial.remove(id); reply(id, answer, spoken); });
+              }).start();
+            }
+
+            private void reply(long id, String text, boolean spoken) {
+              Store.add(this, id, "model", text);
+              if (isDestroyed()) return;
+              render();
+              if (spoken || prefs.getBoolean("aloud", false)) {
+                Speaker.speak(this, voice, text, () -> {});
+              }
+            }
+
+            private void talk() {
+              Speaker.stop(voice);
+              Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.TAGS[Prefs.language(this)]);
+              try { startActivityForResult(i, 1); }
+              catch (ActivityNotFoundException e) { Toast.makeText(this, "Install or enable the Google app", Toast.LENGTH_LONG).show(); }
+            }
+
+            @Override protected void onActivityResult(int request, int result, Intent data) {
+              if (request != 1 || result != RESULT_OK || data == null) return;
+              ArrayList<String> words = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+              if (words != null && !words.isEmpty()) send(words.get(0), true);
+            }
+
+            private void openChat(long id) {
+              chat = id;
+              drawer.setVisibility(View.GONE);
+              render();
+            }
+
+            private void showDrawer() {
+              list.removeAllViews();
+              JSONArray chats = Store.all(this);
+              for (int i = 0; i < chats.length(); i++) {
+                JSONObject c = chats.optJSONObject(i);
+                long id = c.optLong("id");
+                TextView item = label(c.optString("title"), 16, TEXT);
+                item.setSingleLine();
+                item.setOnClickListener(v -> openChat(id));
+                item.setOnLongClickListener(v -> {
+                  new AlertDialog.Builder(this).setMessage("Delete this chat?")
+                      .setPositiveButton("Delete", (d, w) -> {
+                        Store.delete(this, id);
+                        if (id == chat) chat = System.currentTimeMillis();
+                        render();
+                        showDrawer();
+                      }).setNegativeButton("Cancel", null).show();
+                  return true;
+                });
+                list.addView(item);
+              }
+              drawer.setVisibility(View.VISIBLE);
+            }
+
+            private void showSettings() {
+              LinearLayout box = column();
+              box.setPadding(dp(20), dp(8), dp(20), dp(8));
+              int oldLanguage = Prefs.language(this);
+              Spinner mode = spinner(box, Prefs.MODES, Prefs.number(this, "mode", 0, 2));
+              EditText about = new EditText(this);
+              about.setHint("About you, or how Jaff should answer");
+              about.setText(prefs.getString("about", ""));
+              about.setMaxLines(4);
+              box.addView(about);
+              Spinner size = spinner(box, Prefs.SIZES, Prefs.number(this, "size", 1, 3));
+              Spinner language = spinner(box, Prefs.LANGUAGES, oldLanguage);
+              Spinner personality = spinner(box, Prefs.PERSONALITIES, Prefs.number(this, "personality", 0, 3));
+              Spinner length = spinner(box, Prefs.LENGTHS, Prefs.number(this, "length", 0, 2));
+              Spinner theme = spinner(box, new String[]{"Dark theme", "Light theme"}, dark ? 0 : 1);
+              Spinner speed = spinner(box, Prefs.SPEEDS, Prefs.number(this, "speed", 1, 3));
+              Spinner sound = spinner(box, Prefs.SOUNDS, Prefs.number(this, "sound", 0, 3));
+              List<String> ids = new ArrayList<>();
+              ids.add("");
+              try {
+                String wantedLanguage = Locale.forLanguageTag(Prefs.TAGS[oldLanguage]).getLanguage();
+                for (android.speech.tts.Voice v : voice.getVoices())
+                  if (v.getLocale().getLanguage().equals(wantedLanguage)) ids.add(v.getName());
+              } catch (Exception ignored) {}
+              Collections.sort(ids);
+              String[] names = new String[ids.size()];
+              for (int i = 0; i < names.length; i++) names[i] = i == 0 ? "Default phone voice" : "Phone voice " + i;
+              Spinner which = spinner(box, names, Math.max(0, ids.indexOf(prefs.getString("voice", ""))));
+              CheckBox apps = check(box, "Let Jaff open other apps", prefs.getBoolean("apps", true));
+              CheckBox aloud = check(box, "Read typed replies aloud", prefs.getBoolean("aloud", false));
+              Spinner pack = spinner(box, Speaker.PACKS, Prefs.number(this, "pack", 0, Speaker.PACKS.length));
+              CheckBox lock = check(box, "App lock (phone PIN or fingerprint)", prefs.getBoolean("lock", false));
+              CheckBox shots = check(box, "Block screenshots", prefs.getBoolean("shots", false));
+              Runnable keep = () -> prefs.edit().putInt("pack", pack.getSelectedItemPosition())
+                  .putBoolean("lock", lock.isChecked() && getSystemService(KeyguardManager.class).isDeviceSecure())
+                  .putBoolean("shots", shots.isChecked())
+                  .putInt("lang", language.getSelectedItemPosition())
+                  .putInt("mode", mode.getSelectedItemPosition())
+                  .putInt("size", size.getSelectedItemPosition())
+                  .putString("about", about.getText().toString().trim())
+                  .putInt("personality", personality.getSelectedItemPosition())
+                  .putInt("length", length.getSelectedItemPosition())
+                  .putBoolean("dark", theme.getSelectedItemPosition() == 0)
+                  .putInt("speed", speed.getSelectedItemPosition())
+                  .putInt("sound", sound.getSelectedItemPosition())
+                  .putString("voice", language.getSelectedItemPosition() == oldLanguage ? ids.get(which.getSelectedItemPosition()) : "")
+                  .putBoolean("apps", apps.isChecked()).putBoolean("aloud", aloud.isChecked()).apply();
+              box.addView(button("Test voice", v -> {
+                keep.run();
+                Speaker.speak(this, voice, "Hello, I am Jaff. How can I help you?", () -> {});
+              }));
+              box.addView(button("Start hands-free (say Jaff)", v -> { keep.run(); startHandsFree(); }));
+              box.addView(button("Stop hands-free", v -> stopService(new Intent(this, VoiceService.class))));
+              box.addView(button("Allow opening apps in hands-free", v -> startActivity(new Intent(
+                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())))));
+              box.addView(button("Delete all chats", v -> new AlertDialog.Builder(this).setMessage("Delete every saved chat?")
+                  .setPositiveButton("Delete", (d, w) -> {
+                    Store.deleteAll(this);
+                    chat = System.currentTimeMillis();
+                    render();
+                  }).setNegativeButton("Cancel", null).show()));
+              ScrollView s = new ScrollView(this);
+              s.addView(box);
+              settings = new AlertDialog.Builder(this).setTitle("Settings").setView(s)
+                  .setPositiveButton("Save", (d, w) -> {
+                    keep.run();
+                    secure();
+                    if (lock.isChecked() && !prefs.getBoolean("lock", false))
+                      Toast.makeText(this, "Set a phone screen lock first", Toast.LENGTH_LONG).show();
+                    if (prefs.getBoolean("dark", true) != dark) recreate();
+                    else render();
+                  }).setNegativeButton("Close", null).show();
+            }
+
+            private void secure() {
+              if (prefs.getBoolean("shots", false)) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+              else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+
+            @Override protected void onStart() {
+              super.onStart();
+              if (!prefs.getBoolean("lock", false) || asking || SystemClock.elapsedRealtime() - leftAt < 30000 && leftAt > 0) return;
+              if (!getSystemService(KeyguardManager.class).isDeviceSecure()) return;
+              asking = true;
+              getWindow().getDecorView().setAlpha(0f);
+              new android.hardware.biometrics.BiometricPrompt.Builder(this).setTitle("Unlock Jaff AI")
+                  .setAllowedAuthenticators(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK
+                      | android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                  .build().authenticate(new CancellationSignal(), getMainExecutor(),
+                      new android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                        @Override public void onAuthenticationSucceeded(android.hardware.biometrics.BiometricPrompt.AuthenticationResult r) {
+                          asking = false;
+                          unlocked = true;
+                          getWindow().getDecorView().setAlpha(1f);
+                        }
+                        @Override public void onAuthenticationError(int code, CharSequence message) {
+                          asking = false;
+                          finish();
+                        }
+                      });
+            }
+
+            @Override protected void onStop() {
+              super.onStop();
+              if (unlocked) leftAt = SystemClock.elapsedRealtime();
+              if (settings != null && prefs.getBoolean("lock", false)) settings.dismiss();
+            }
+
+            private CheckBox check(LinearLayout box, String text, boolean on) {
+              CheckBox c = new CheckBox(this);
+              c.setText(text);
+              c.setChecked(on);
+              box.addView(c);
+              return c;
+            }
+
+            private void startHandsFree() {
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"}, 2);
+                return;
+              }
+              stopService(new Intent(this, VoiceService.class));
+              input.postDelayed(() -> startForegroundService(new Intent(this, VoiceService.class)), 400);
+              Toast.makeText(this, "Say: Jaff", Toast.LENGTH_LONG).show();
+            }
+
+            @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startHandsFree();
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/haider/jaff/Prefs.java <<'EOF'
+          package com.haider.jaff;
+
+          import android.content.*;
+          import android.speech.tts.*;
+          import java.util.*;
+
+          final class Prefs {
+            static final String[] LANGUAGES = {"English", "Urdu", "Hindi", "Arabic", "Spanish", "French", "Portuguese", "Indonesian", "Bengali", "Turkish", "Russian", "German"};
+            static final String[] TAGS = {"en-US", "ur-PK", "hi-IN", "ar-SA", "es-ES", "fr-FR", "pt-BR", "id-ID", "bn-BD", "tr-TR", "ru-RU", "de-DE"};
+            static final String[] PERSONALITIES = {"Frank", "Funny", "Serious"};
+            static final String[] LENGTHS = {"Short answers", "Detailed answers"};
+            static final String[] MODES = {"Fast answers", "Smart mode (thinks deeper, slower)"};
+            static final String[] SIZES = {"Small text", "Normal text", "Large text"};
+            static final String[] SPEEDS = {"Slow voice", "Normal speed", "Fast voice"};
+            static final String[] SOUNDS = {"Normal sound", "Male style (deeper)", "Female style (higher)"};
+
+            static SharedPreferences of(Context c) { return c.getSharedPreferences("l", Context.MODE_PRIVATE); }
+
+            static int number(Context c, String name, int fallback, int size) {
+              int n = of(c).getInt(name, fallback);
+              return n >= 0 && n < size ? n : fallback;
+            }
+
+            static int language(Context c) { return number(c, "lang", 0, TAGS.length); }
+
+            static String rules(Context c) {
+              String[] styles = {"Be frank and direct, friendly, and joke now and then.", "Be playful and funny, but stay accurate. Do not joke about serious or sad matters.", "Be calm, serious and professional. Do not joke."};
+              String language = LANGUAGES[language(c)];
+              String about = of(c).getString("about", "");
+              String today = new java.text.SimpleDateFormat("EEEE d MMMM yyyy, HH:mm z", Locale.US).format(new Date());
+              return "You are Jaff, a smart, knowledgeable assistant for people worldwide. The current date and time is " + today
+                  + ". You have no live internet access, so say so when asked about news, scores, prices or weather that may have changed. "
+                  + (about.isEmpty() ? "" : "The user told you this about themselves and how to answer: " + about + ". ")
+                  + "" + styles[number(c, "personality", 0, 3)]
+                  + " The user chose " + language + ", so reply in " + language + ". If the latest message is clearly in another language, reply in that language. If the user types Roman Urdu, reply in Roman Urdu. "
+                  + (number(c, "length", 0, 2) == 0 ? "Keep answers short." : "Give detailed, well explained answers.")
+                  + " Think carefully, be accurate, and admit when unsure. When the user asks for code, an essay or other writing, give the complete result they asked for, even if answers are otherwise short. Never brush off a request; if it is very big, give a simple working first version. Do not use markdown.";
+            }
+
+            private static Locale localeFor(Context c, String text) {
+              Locale chosen = Locale.forLanguageTag(TAGS[language(c)]);
+              String own = chosen.getLanguage();
+              if (text.matches("(?s).*[\\u0600-\\u06FF].*")) return own.equals("ar") ? chosen : new Locale("ur", "PK");
+              if (text.matches("(?s).*[\\u0900-\\u097F].*")) return new Locale("hi", "IN");
+              if (text.matches("(?s).*[\\u0980-\\u09FF].*")) return new Locale("bn", "BD");
+              if (text.matches("(?s).*[\\u0400-\\u04FF].*")) return new Locale("ru", "RU");
+              if (own.equals("ur") || own.equals("ar") || own.equals("hi") || own.equals("bn") || own.equals("ru")) return Locale.US;
+              return chosen;
+            }
+
+            /* Returns false if the phone has no voice for the language or speaking failed. */
+            static boolean speak(Context c, TextToSpeech tts, String text) {
+              Locale locale = localeFor(c, text);
+              if (tts.setLanguage(locale) < 0) return false;
+              String wanted = of(c).getString("voice", "");
+              try {
+                for (Voice v : tts.getVoices())
+                  if (v.getName().equals(wanted) && v.getLocale().getLanguage().equals(locale.getLanguage())) tts.setVoice(v);
+              } catch (Exception ignored) {}
+              int personality = number(c, "personality", 0, 3);
+              int sound = number(c, "sound", 0, 3);
+              float speed = new float[]{0.8f, 1f, 1.25f}[number(c, "speed", 1, 3)] * new float[]{1f, 1.1f, 0.92f}[personality];
+              float pitch = new float[]{1f, 0.8f, 1.25f}[sound] * new float[]{1f, 1.08f, 0.93f}[personality];
+              tts.setSpeechRate(speed);
+              tts.setPitch(pitch);
+              String part = text.length() > 3500 ? text.substring(0, 3500) : text;
+              return tts.speak(part, TextToSpeech.QUEUE_FLUSH, null, "l") == TextToSpeech.SUCCESS;
+            }
+
+            /* Handles requests such as "speak in Spanish" or "Urdu mein baat karo". */
+            static String switchLanguage(Context c, String said) {
+              String t = said.toLowerCase(Locale.ROOT).trim().replaceAll("[.!?]+$", "");
+              for (int i = 0; i < LANGUAGES.length; i++) {
+                String n = LANGUAGES[i].toLowerCase(Locale.ROOT);
+                boolean asked = t.equals("speak " + n) || t.equals("speak in " + n) || t.equals("talk in " + n)
+                    || t.equals("change language to " + n) || t.equals("switch to " + n)
+                    || t.equals(n + " mein baat karo") || t.equals(n + " main baat karo") || t.equals(n + " mein bolo");
+                if (asked) {
+                  of(c).edit().putInt("lang", i).putString("voice", "").apply();
+                  return "Okay, I will use " + LANGUAGES[i] + " now.";
+                }
+              }
+              if (t.equals("\u0627\u0631\u062f\u0648 \u0645\u06cc\u06ba \u0628\u0627\u062a \u06a9\u0631\u0648")) {
+                of(c).edit().putInt("lang", 1).putString("voice", "").apply();
+                return "\u0679\u06be\u06cc\u06a9 \u06c1\u06d2\u060c \u0627\u0628 \u0627\u0631\u062f\u0648 \u0645\u06cc\u06ba \u0628\u0627\u062a \u06a9\u0631\u06cc\u06ba \u06af\u06d2\u06d4";
+              }
+              return null;
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/haider/jaff/Speaker.java <<'EOF'
+          package com.haider.jaff;
+
+          import android.content.Context;
+          import android.media.MediaPlayer;
+          import android.os.*;
+          import android.speech.tts.TextToSpeech;
+          import android.util.Base64;
+          import org.json.*;
+          import java.io.*;
+          import java.net.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+
+          /* Voice packs. Pack 0 is the phone voice; the others are online Gemini voices. */
+          final class Speaker {
+            static final String[] PACKS = {"Phone voice (works without limits)", "Jaff - friendly guide", "Atlas - firm and confident",
+                "Sunny - upbeat", "Sage - calm teacher", "Luna - soft", "Rocky - deep and gravelly", "Spark - excited", "Honey - warm"};
+            private static final String[] VOICES = {"", "Achird", "Kore", "Puck", "Charon", "Achernar", "Algenib", "Fenrir", "Sulafat"};
+            private static final String[] STYLES = {"", "friendly and natural", "firm and confident", "cheerful and upbeat",
+                "calm and informative", "soft and gentle", "deep and relaxed", "excited and energetic", "warm and kind"};
+            private static final Handler main = new Handler(Looper.getMainLooper());
+            private static MediaPlayer player;
+            private static int turn = 0;
+
+            static void stop(TextToSpeech tts) {
+              turn++;
+              if (player != null) { player.release(); player = null; }
+              if (tts != null) tts.stop();
+            }
+
+            /* Call on the main thread. With the phone voice, its progress listener reports the end; done covers every other case. */
+            static void speak(Context c, TextToSpeech tts, String text, Runnable done) {
+              stop(tts);
+              int pack = Prefs.number(c, "pack", 0, PACKS.length);
+              if (pack == 0) { phone(c, tts, text, done); return; }
+              final int mine = turn;
+              Context app = c.getApplicationContext();
+              new Thread(() -> {
+                byte[] audio = fetch(text.length() > 1500 ? text.substring(0, 1500) : text, pack);
+                main.post(() -> {
+                  if (mine != turn) return;
+                  if (audio == null || !play(app, audio, done)) phone(app, tts, text, done);
+                });
+              }).start();
+            }
+
+            private static void phone(Context c, TextToSpeech tts, String text, Runnable done) {
+              if (tts == null || !Prefs.speak(c, tts, text)) done.run();
+            }
+
+            private static boolean play(Context c, byte[] audio, Runnable done) {
+              try {
+                File file = new File(c.getCacheDir(), "voice.wav");
+                Files.write(file.toPath(), audio);
+                player = new MediaPlayer();
+                player.setDataSource(file.getPath());
+                player.setOnCompletionListener(p -> done.run());
+                player.setOnErrorListener((p, a, b) -> { done.run(); return true; });
+                player.prepare();
+                player.start();
+                return true;
+              } catch (Exception e) {
+                if (player != null) { player.release(); player = null; }
+                return false;
+              }
+            }
+
+            private static byte[] fetch(String text, int pack) {
+              try {
+                JSONObject part = new JSONObject().put("text", text).put("speech_metadata", new JSONObject().put("style", STYLES[pack]));
+                JSONObject body = new JSONObject()
+                    .put("contents", new JSONArray().put(new JSONObject().put("role", "user").put("parts", new JSONArray().put(part))))
+                    .put("generationConfig", new JSONObject().put("responseModalities", new JSONArray().put("AUDIO"))
+                        .put("speechConfig", new JSONObject().put("voiceConfig", new JSONObject().put("voice", VOICES[pack]))));
+                HttpURLConnection h = (HttpURLConnection) new URL(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent").openConnection();
+                h.setConnectTimeout(10000);
+                h.setReadTimeout(30000);
+                h.setDoOutput(true);
+                h.setRequestProperty("Content-Type", "application/json");
+                h.setRequestProperty("x-goog-api-key", Secret.key());
+                try (OutputStream out = h.getOutputStream()) { out.write(body.toString().getBytes(StandardCharsets.UTF_8)); }
+                if (h.getResponseCode() != 200) return null;
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (InputStream in = h.getInputStream()) {
+                  byte[] buffer = new byte[8192];
+                  for (int n; (n = in.read(buffer)) > 0; ) bytes.write(buffer, 0, n);
+                }
+                String data = new JSONObject(bytes.toString("UTF-8")).getJSONArray("candidates").getJSONObject(0)
+                    .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData").getString("data");
+                return Base64.decode(data, Base64.DEFAULT);
+              } catch (Exception e) {
+                return null;
+              }
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/haider/jaff/Store.java <<'EOF'
+          package com.haider.jaff;
+
+          import android.content.Context;
+          import android.security.keystore.*;
+          import java.security.KeyStore;
+          import javax.crypto.*;
+          import javax.crypto.spec.GCMParameterSpec;
+          import org.json.*;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.*;
+
+          final class Store {
+            private static SecretKey key() throws Exception {
+              KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+              store.load(null);
+              if (!store.containsAlias("chats")) {
+                KeyGenerator maker = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+                maker.init(new KeyGenParameterSpec.Builder("chats", KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+                maker.generateKey();
+              }
+              return (SecretKey) store.getKey("chats", null);
+            }
+
+            /* Throws instead of returning an empty list, so an unreadable file is never overwritten by add(). */
+            private static JSONArray read(Context c) throws Exception {
+              File file = new File(c.getFilesDir(), "chats.bin");
+              if (!file.exists()) return new JSONArray();
+              byte[] data = Files.readAllBytes(file.toPath());
+              Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+              cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, data, 0, 12));
+              return new JSONArray(new String(cipher.doFinal(data, 12, data.length - 12), StandardCharsets.UTF_8));
+            }
+
+            static synchronized JSONArray all(Context c) {
+              try { return read(c); } catch (Exception e) { return new JSONArray(); }
+            }
+
+            private static void save(Context c, JSONArray chats) {
+              try {
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, key());
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                bytes.write(cipher.getIV());
+                bytes.write(cipher.doFinal(chats.toString().getBytes(StandardCharsets.UTF_8)));
+                File temp = new File(c.getFilesDir(), "chats.tmp");
+                Files.write(temp.toPath(), bytes.toByteArray());
+                Files.move(temp.toPath(), new File(c.getFilesDir(), "chats.bin").toPath(), StandardCopyOption.REPLACE_EXISTING);
+              } catch (Exception ignored) {}
+            }
+
+            static synchronized JSONArray messages(Context c, long id) {
+              JSONArray chats = all(c);
+              for (int i = 0; i < chats.length(); i++) {
+                JSONObject chat = chats.optJSONObject(i);
+                if (chat.optLong("id") == id) return chat.optJSONArray("messages");
+              }
+              return new JSONArray();
+            }
+
+            static synchronized void add(Context c, long id, String role, String text) {
+              try {
+                JSONArray chats = read(c);
+                JSONArray updated = new JSONArray();
+                JSONObject current = null;
+                for (int i = 0; i < chats.length(); i++) {
+                  JSONObject chat = chats.getJSONObject(i);
+                  if (chat.getLong("id") == id) current = chat;
+                }
+                if (current == null) current = new JSONObject().put("id", id)
+                    .put("title", text.length() > 35 ? text.substring(0, 35) + "..." : text).put("messages", new JSONArray());
+                current.getJSONArray("messages").put(new JSONObject().put("role", role).put("text", text));
+                updated.put(current);
+                for (int i = 0; i < chats.length(); i++)
+                  if (chats.getJSONObject(i).getLong("id") != id) updated.put(chats.getJSONObject(i));
+                save(c, updated);
+              } catch (Exception ignored) {}
+            }
+
+            static synchronized void rate(Context c, long id, int index, int value) {
+              JSONArray chats = all(c);
+              try {
+                for (int i = 0; i < chats.length(); i++) {
+                  JSONObject chat = chats.getJSONObject(i);
+                  if (chat.getLong("id") == id) chat.getJSONArray("messages").getJSONObject(index).put("rating", value);
+                }
+                save(c, chats);
+              } catch (JSONException ignored) {}
+            }
+
+            static synchronized boolean dropLastReply(Context c, long id) {
+              JSONArray chats = all(c);
+              try {
+                for (int i = 0; i < chats.length(); i++) {
+                  JSONObject chat = chats.getJSONObject(i);
+                  JSONArray m = chat.getJSONArray("messages");
+                  if (chat.getLong("id") == id && m.length() > 1 && "model".equals(m.getJSONObject(m.length() - 1).getString("role"))) {
+                    m.remove(m.length() - 1);
+                    save(c, chats);
+                    return true;
+                  }
+                }
+              } catch (JSONException ignored) {}
+              return false;
+            }
+
+            static synchronized void deleteAll(Context c) { save(c, new JSONArray()); }
+
+            static synchronized void delete(Context c, long id) {
+              JSONArray chats = all(c);
+              JSONArray kept = new JSONArray();
+              for (int i = 0; i < chats.length(); i++)
+                if (chats.optJSONObject(i).optLong("id") != id) kept.put(chats.optJSONObject(i));
+              save(c, kept);
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/haider/jaff/VoiceService.java <<'EOF'
+          package com.haider.jaff;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ServiceInfo;
+          import android.media.AudioManager;
+          import android.os.*;
+          import android.speech.*;
+          import android.speech.tts.*;
+          import java.util.*;
+
+          public class VoiceService extends Service {
+            private final Handler main = new Handler(Looper.getMainLooper());
+            private final Runnable listen = this::listen;
+            private final Runnable unmute = this::unmute;
+            private final long chat = System.currentTimeMillis();
+            private SpeechRecognizer ear;
+            private TextToSpeech voice;
+            private AudioManager audio;
+            private boolean alive = true, busy = false, muted = false;
+            private long awakeUntil = 0;
+
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            @Override public int onStartCommand(Intent i, int flags, int startId) {
+              if (i == null || "stop".equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("l", "Jaff", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, note("Say: Jaff"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+              if (ear != null) return START_NOT_STICKY;
+              if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                show("Install or enable the Google app for speech.");
+                return START_NOT_STICKY;
+              }
+              audio = getSystemService(AudioManager.class);
+              voice = new TextToSpeech(this, status -> {
+                if (status != TextToSpeech.SUCCESS) return;
+                voice.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                  public void onStart(String u) {}
+                  public void onDone(String u) { main.post(() -> resume()); }
+                  public void onError(String u) { main.post(() -> resume()); }
+                });
+              });
+              createEar();
+              listen();
+              return START_NOT_STICKY;
+            }
+
+            private void createEar() {
+              if (ear != null) ear.destroy();
+              ear = SpeechRecognizer.createSpeechRecognizer(this);
+              ear.setRecognitionListener(new RecognitionListener() {
+                public void onResults(Bundle r) {
+                  ArrayList<String> words = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                  if (words == null || words.isEmpty()) later(150); else heard(words);
+                }
+                public void onError(int e) {
+                  if (e == SpeechRecognizer.ERROR_NO_MATCH || e == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) later(150);
+                  else { if (alive) main.post(() -> { if (alive) { createEar(); later(1500); } }); }
+                }
+                public void onEndOfSpeech() { quiet(); }
+                public void onReadyForSpeech(Bundle b) {}
+                public void onBeginningOfSpeech() {}
+                public void onRmsChanged(float v) {}
+                public void onBufferReceived(byte[] b) {}
+                public void onPartialResults(Bundle b) {}
+                public void onEvent(int t, Bundle b) {}
+              });
+            }
+
+            /* Hides the start and stop beep, but never while other audio is playing. */
+            private void quiet() {
+              if (!muted && !audio.isMusicActive()) {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                muted = true;
+              }
+              main.removeCallbacks(unmute);
+              main.postDelayed(unmute, 800);
+            }
+
+            private void unmute() {
+              if (muted) audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+              muted = false;
+            }
+
+            private void listen() {
+              if (!alive || busy) return;
+              quiet();
+              ear.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.TAGS[Prefs.language(this)]));
+            }
+
+            private void later(long wait) {
+              main.removeCallbacks(listen);
+              if (alive && !busy) main.postDelayed(listen, wait);
+            }
+
+            private void resume() { busy = false; later(150); }
+
+            private void heard(ArrayList<String> options) {
+              String command = null;
+              for (String option : options) {
+                String text = option.toLowerCase(Locale.ROOT).trim();
+                java.util.regex.Matcher wake = java.util.regex.Pattern.compile(
+                    "(?:^| )(?:jaff|jaf|jeff|\u062c\u06cc\u0641|\u062c\u0627\u0641)(?= |$|,)").matcher(text);
+                if (wake.find()) command = text.substring(wake.end()).replaceFirst("^,", "").trim();
+                if (command != null) break;
+              }
+              if (command == null && SystemClock.elapsedRealtime() < awakeUntil) command = options.get(0);
+              if (command == null) { later(150); return; }
+              busy = true;
+              if (command.isEmpty()) {
+                awakeUntil = SystemClock.elapsedRealtime() + 12000;
+                speak("Yes?");
+                return;
+              }
+              awakeUntil = 0;
+              Store.add(this, chat, "user", command);
+              String done = Prefs.switchLanguage(this, command);
+              if (done == null) done = Brain.openApp(this, command);
+              if (done != null) { Store.add(this, chat, "model", done); speak(done); return; }
+              show("Thinking...");
+              new Thread(() -> {
+                String answer = Brain.answer(this, Store.messages(this, chat));
+                Store.add(this, chat, "model", answer);
+                main.post(() -> speak(answer));
+              }).start();
+            }
+
+            private void speak(String text) {
+              if (!alive) return;
+              show(text);
+              main.removeCallbacks(unmute);
+              unmute();
+              Speaker.speak(this, voice, text, () -> resume());
+            }
+
+            private Notification note(String text) {
+              PendingIntent stop = PendingIntent.getService(this, 0,
+                  new Intent(this, VoiceService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+              PendingIntent open = PendingIntent.getActivity(this, 0,
+                  new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+              return new Notification.Builder(this, "l")
+                  .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                  .setContentTitle("Jaff AI")
+                  .setVisibility(Notification.VISIBILITY_PRIVATE)
+                  .setContentText(text)
+                  .setStyle(new Notification.BigTextStyle().bigText(text))
+                  .setContentIntent(open)
+                  .addAction(new Notification.Action.Builder(null, "Stop", stop).build())
+                  .build();
+            }
+
+            private void show(String text) { getSystemService(NotificationManager.class).notify(1, note(text)); }
+
+            @Override public void onDestroy() {
+              alive = false;
+              main.removeCallbacksAndMessages(null);
+              if (audio != null) unmute();
+              if (ear != null) ear.destroy();
+              Speaker.stop(voice);
+              if (voice != null) voice.shutdown();
+              super.onDestroy();
+            }
+          }
+          EOF
+          cat > app/src/main/res/drawable/logo.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#0B0B12" android:pathData="M0,0h108v108h-108z"/>
+            <path android:fillColor="#7C4DFF" android:pathData="M54,14a40,40 0 1,0 0.1,0z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M46,32H70V60C70,82 38,82 36,62L46,60C47,69 60,69 60,59V41H46Z"/>
+            <path android:fillColor="#FFE08A" android:pathData="M82,16Q84,26 94,28Q84,30 82,40Q80,30 70,28Q80,26 82,16Z"/>
+          </vector>
+          EOF
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'JaffAI'
+          include ':app'
+          EOF
+      - name: Add the hidden AI key
+        env:
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+        run: |
+          python3 - <<'EOF'
+          import os, sys
+          key = os.environ.get('GEMINI_KEY', '').strip()
+          if not key:
+              sys.exit('Add the GEMINI_KEY secret: Settings, Secrets and variables, Actions')
+          data = ','.join(str(b ^ 90) for b in key.encode())
+          java = ('package com.haider.jaff;\nfinal class Secret {\n  static String key() {\n'
+                  '    int[] d = {' + data + '};\n    StringBuilder s = new StringBuilder();\n'
+                  '    for (int b : d) s.append((char) (b ^ 90));\n    return s.toString();\n  }\n}\n')
+          open('app/src/main/java/com/haider/jaff/Secret.java', 'w').write(java)
+          EOF
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - run: gradle :app:assembleDebug
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk JaffAI.apk
+          gh release create "jaff-${{ github.run_number }}" JaffAI.apk --title "Jaff AI ${{ github.run_number }}" --notes "Download JaffAI.apk"
